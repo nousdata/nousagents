@@ -3,6 +3,8 @@ memory on its disk."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import shutil
@@ -19,9 +21,10 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_mcp_adapters.tools import load_mcp_tools
+from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 from langchain_openrouter import ChatOpenRouter
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from mcp.types import CallToolResult, TextContent, Tool
 
 from .config import Config
 from .prompt import stamped, system_prompt
@@ -74,21 +77,105 @@ def _model(config: Config) -> BaseChatModel:
     )
 
 
+# One server's tools, and what it says about using them.
+Offer = tuple[list[BaseTool], str]
+
+
+def _offer(session: Any, name: str, tools: list[Tool], guide: str) -> Offer:
+    return [
+        convert_mcp_tool_to_langchain_tool(session, tool, server_name=name) for tool in tools
+    ], guide
+
+
 @asynccontextmanager
-async def _server(
-    client: MultiServerMCPClient, name: str
-) -> AsyncIterator[tuple[list[BaseTool], str]]:
-    """One server's tools and what it says about using them. A server that does not answer fails
-    in here, so it closes its own connection and leaves the others alone."""
+async def _session(client: MultiServerMCPClient, name: str) -> AsyncIterator[tuple[Any, str]]:
+    """A server that does not answer fails in here, so it closes its own connection and leaves
+    the others alone."""
     async with client.session(name, auto_initialize=False) as session:
         about = await session.initialize()
-        tools = await load_mcp_tools(session, server_name=name, handle_tool_errors=True)
-        yield tools, about.instructions or ""
+        yield session, about.instructions or ""
+
+
+class _StartedWhenUsed:
+    """Stands in for the session of a tool server that runs on this machine. Starting one takes
+    seconds (a browser), and most messages never use it, so the first call to it starts it."""
+
+    def __init__(self, client: MultiServerMCPClient, name: str) -> None:
+        self._client, self._name = client, name
+        self._session: asyncio.Future[Any] | None = None
+        self._finished = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    async def _hold(self, ready: asyncio.Future[Any]) -> None:
+        # A session has to be closed by the task that opened it, and tool calls come from many.
+        try:
+            async with _session(self._client, self._name) as (session, _):
+                ready.set_result(session)
+                await self._finished.wait()
+        except Exception as e:
+            log.exception("add-on %s did not start, or stopped", self._name)
+            if not ready.done():
+                ready.set_exception(e)
+
+    async def call_tool(self, *args: Any, **kwargs: Any) -> CallToolResult:
+        if self._session is None:
+            self._session = asyncio.get_running_loop().create_future()
+            self._task = asyncio.create_task(self._hold(self._session))
+        try:
+            session = await asyncio.shield(self._session)
+        except Exception:
+            problem = TextContent(type="text", text=f"{self._name} is not working right now.")
+            return CallToolResult(content=[problem], isError=True)
+        return await session.call_tool(*args, **kwargs)
+
+    async def close(self) -> None:
+        self._finished.set()
+        if self._task:
+            await self._task
+
+
+def _last_offer(known: Path, server: dict[str, Any]) -> tuple[list[Tool], str] | None:
+    if not known.exists():
+        return None
+    last = json.loads(known.read_text())
+    if last["server"] != server:
+        return None
+    return [Tool.model_validate(tool) for tool in last["tools"]], last["guide"]
+
+
+def _keep_offer(known: Path, server: dict[str, Any], tools: list[Tool], guide: str) -> None:
+    as_json = [tool.model_dump(mode="json", by_alias=True) for tool in tools]
+    known.write_text(json.dumps({"server": server, "tools": as_json, "guide": guide}))
+
+
+@asynccontextmanager
+async def _server(
+    client: MultiServerMCPClient, name: str, server: dict[str, Any], known: Path
+) -> AsyncIterator[Offer]:
+    """One server's tools for this turn. For one that runs here, what it offered last time is
+    kept in `known`; a new version is a new command, and is asked again."""
+    here = server["transport"] == "stdio"
+    if here and (last := _last_offer(known, server)):
+        later = _StartedWhenUsed(client, name)
+        try:
+            yield _offer(later, name, *last)
+        finally:
+            await later.close()
+        return
+    async with _session(client, name) as (session, guide):
+        page = await session.list_tools()
+        tools = page.tools
+        while page.nextCursor:
+            page = await session.list_tools(page.nextCursor)
+            tools += page.tools
+        if here:
+            _keep_offer(known, server, tools, guide)
+        yield _offer(session, name, tools, guide)
 
 
 @asynccontextmanager
 async def _tools(
-    servers: dict[str, Any],
+    servers: dict[str, Any], data: Path
 ) -> AsyncIterator[tuple[list[BaseTool], dict[str, str], list[str]]]:
     """Every server's tools, each on one connection for the whole turn (a browser has to stay
     open between clicks), the servers' guides, and the names of those that did not answer."""
@@ -97,9 +184,11 @@ async def _tools(
     guides: dict[str, str] = {}
     unavailable: list[str] = []
     async with AsyncExitStack() as open_servers:
-        for name in servers:
+        for name, server in servers.items():
             try:
-                its_tools, guide = await open_servers.enter_async_context(_server(client, name))
+                its_tools, guide = await open_servers.enter_async_context(
+                    _server(client, name, server, data / f"tools-{name}.json")
+                )
             except Exception:
                 log.exception("add-on %s did not start", name)
                 unavailable.append(name)
@@ -148,7 +237,11 @@ async def open_agent(
             if not memory_file.exists():
                 memory_file.write_text("# What I know about the person I work for\n")
             tidying = conversation.startswith(TIDY)
-            async with _tools({} if tidying else config.servers) as (tools, guides, unavailable):
+            async with _tools({} if tidying else config.servers, data) as (
+                tools,
+                guides,
+                unavailable,
+            ):
                 agent = create_deep_agent(
                     model=chat_model,
                     tools=tools,

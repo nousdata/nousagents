@@ -167,6 +167,28 @@ def test_a_local_add_on_keeps_its_state_between_steps_and_brings_its_guide(tmp_p
     assert "Count carefully." in results(model)[-1]
 
 
+def test_a_local_add_on_starts_again_only_when_it_is_used(tmp_path):
+    program, starts = tmp_path / "counter.py", tmp_path / "starts"
+    program.write_text(f"open({str(starts)!r}, 'a').write('x')\n" + COUNTER)
+    server = {"transport": "stdio", "command": sys.executable, "args": [str(program)]}
+    config = Config("a", "i", "m", "u", servers={"counter": server})
+
+    def times_started(*messages):
+        starts.write_text("")
+        _, model = answer_with(config, tmp_path / "data", *messages)
+        return len(starts.read_text()), results(model)
+
+    assert times_started(AIMessage("hi"))[0] == 1  # the first time, to learn what it offers
+    assert times_started(AIMessage("hi"))[0] == 0
+    both = AIMessage("", tool_calls=call("step", {}).tool_calls + call("step", {}).tool_calls)
+    for n, one in enumerate(both.tool_calls):
+        one["id"] = f"both-{n}"
+    started, steps = times_started(both, call("step", {}), AIMessage("ok"))
+    assert started == 1 and sorted(steps[-3:]) == ["step 1", "step 2", "step 3"]
+    program.unlink()
+    assert "not working right now" in times_started(call("step", {}), AIMessage("ok"))[1][-1]
+
+
 def test_what_it_learns_is_in_front_of_it_from_the_next_message_on(tmp_path):
     config = Config("a", "i", "m", "u")
     line = "# What I know about the person I work for"
