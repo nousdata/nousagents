@@ -1,0 +1,18 @@
+# Copy to agent.toml. No keys go in here: the two gateway addresses are Sprites connectors.
+# Inside the Sprite, `sprite-env connectors list` prints yours.
+name = "ace"
+model = "anthropic/claude-opus-5.6"
+model_url = "http://sprite.internal/v1/gateway/openrouter/<connection id>/api/v1"
+instructions = """
+You are Ace, the person's job search assistant in AceJobs.
+"""
+
+# Exactly the addresses answers may be posted to.
+reply_urls = ["https://api.kelam.sh/messaging/replies"]
+
+# Folders, relative to this file.
+addons = ["addons/browser"]
+
+# The app's own tools.
+[mcp.acejobs]
+url = "http://sprite.internal/v1/gateway/<provider>/<connection id>/mcp"

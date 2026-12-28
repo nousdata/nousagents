@@ -1,0 +1,10 @@
+# A real Chromium on this Sprite. Its profile is on disk, so sign-ins last.
+command = [
+    "npx", "-y", "@playwright/mcp@0.0.88",
+    "--headless",
+    "--browser", "chromium",
+    "--user-data-dir", "/home/sprite/browser-profile",
+    "--image-responses", "omit",
+    # Downloads and screenshots go where the agent can open them: /browser/ to it.
+    "--output-dir", "/home/sprite/nousagents/data/files/browser",
+]

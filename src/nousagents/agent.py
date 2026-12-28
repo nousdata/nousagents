@@ -1,0 +1,117 @@
+"""The agent: Deep Agents, with the app's tools and add-ons, a shell on this Sprite, and a
+memory on its disk."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from deepagents import create_deep_agent
+from deepagents.backends import LocalShellBackend
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import BaseTool
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
+from langchain_openrouter import ChatOpenRouter
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from .config import Config
+from .prompt import stamped, system_prompt
+
+log = logging.getLogger("nousagents")
+
+# (conversation, message id, text) -> answer
+Run = Callable[[str, str, str], Awaitable[str]]
+
+
+def _model(config: Config) -> BaseChatModel:
+    # The connector replaces this with the real key.
+    return ChatOpenRouter(
+        model=config.model, base_url=config.model_url, api_key="held-by-the-connector"
+    )
+
+
+@asynccontextmanager
+async def _tools(servers: dict[str, Any]) -> AsyncIterator[tuple[list[BaseTool], list[str]]]:
+    """Every server's tools, each on one connection for the whole turn (a browser has to stay
+    open between clicks), and the names of the servers that did not answer."""
+    client = MultiServerMCPClient(servers)
+    tools: list[BaseTool] = []
+    unavailable: list[str] = []
+    async with AsyncExitStack() as open_sessions:
+        for name in servers:
+            try:
+                session = await open_sessions.enter_async_context(client.session(name))
+                tools += await load_mcp_tools(session, server_name=name, handle_tool_errors=True)
+            except Exception:
+                log.exception("add-on %s did not start", name)
+                unavailable.append(name)
+        yield tools, unavailable
+
+
+def _install_skills(config: Config, files: Path) -> list[str]:
+    """Fresh copies at each start, so an update here reaches the agent."""
+    skills = files / "skills"
+    shutil.rmtree(skills, ignore_errors=True)
+    for folder in config.skills:
+        shutil.copytree(folder, skills / folder.name)
+    return ["/skills/"] if config.skills else []
+
+
+def _log_exchange(folder: Path, text: str, answer: str) -> None:
+    """Every word said, one file a day, for the agent to search."""
+    now = datetime.now(UTC)
+    folder.mkdir(exist_ok=True)
+    with (folder / f"{now:%Y-%m-%d}.md").open("a") as day:
+        day.write(f"## {now:%H:%M} UTC\nThem: {text}\n\nYou: {answer}\n\n")
+
+
+@asynccontextmanager
+async def open_agent(
+    config: Config, data: Path, model: BaseChatModel | None = None
+) -> AsyncIterator[Run]:
+    files = data / "files"
+    files.mkdir(parents=True, exist_ok=True)
+    memory_file = files / "memory.md"
+    skills = _install_skills(config, files)
+    # The shell gets these two variables and nothing else of this process's.
+    shell = LocalShellBackend(
+        root_dir=files, env={"PATH": os.environ["PATH"], "HOME": str(files.resolve())}
+    )
+    chat_model = model or _model(config)
+
+    async with AsyncSqliteSaver.from_conn_string(str(data / "conversations.db")) as history:
+
+        async def run(conversation: str, message_id: str, text: str) -> str:
+            # Opened each turn, so an app can change its tools without a restart here.
+            if not memory_file.exists():
+                memory_file.write_text("# What I know about the person I work for\n")
+            async with _tools(config.servers) as (tools, unavailable):
+                agent = create_deep_agent(
+                    model=chat_model,
+                    tools=tools,
+                    # Read each turn: another conversation may have added to it.
+                    system_prompt=system_prompt(
+                        config.instructions, memory_file.read_text(), unavailable
+                    ),
+                    skills=skills or None,
+                    backend=shell,
+                    checkpointer=history,
+                )
+                # The id makes a message that is run again replace itself in the history.
+                result = await agent.ainvoke(
+                    {"messages": [HumanMessage(stamped(text), id=message_id)]},
+                    {"configurable": {"thread_id": conversation}},
+                )
+            answer = str(result["messages"][-1].text).strip()
+            _log_exchange(files / "conversations", text, answer)
+            return answer
+
+        yield run
