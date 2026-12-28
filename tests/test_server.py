@@ -4,6 +4,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from standardwebhooks import Webhook
 from starlette.testclient import TestClient
@@ -189,3 +190,29 @@ def test_the_reply_token_and_words_are_not_kept(tmp_path, replies):
         until(lambda: replies)
         row = Inbox(tmp_path / "inbox.db")._db.execute("SELECT message FROM inbox").fetchone()
     assert row == ("{}",)
+
+
+def test_a_photo_without_words_reaches_the_agent(tmp_path, replies):
+    photo = message(text="", attachments=[{"url": "https://files.example/p.jpg"}])
+    with client(tmp_path, echo) as c:
+        assert post(c, photo).status_code == 202
+        until(lambda: replies)
+        assert post(c, message("m2", text="")).status_code == 422
+    assert replies == ["c1: [They attached a file: https://files.example/p.jpg]"]
+
+
+@pytest.mark.parametrize(("answers", "sent"), [([503, 200], 2), ([502], 1), ([503] * 9, 3)])
+def test_an_answer_is_sent_again_only_when_it_surely_did_not_arrive(monkeypatch, answers, sent):
+    seen = []
+
+    def other_side(request):
+        seen.append(request)
+        return httpx.Response(answers[len(seen) - 1])
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        server.httpx, "AsyncClient", lambda **_: real(transport=httpx.MockTransport(other_side))
+    )
+    monkeypatch.setattr(server, "RETRY_AFTER", (0, 0))
+    asyncio.run(server.send_reply({"url": REPLY, "token": "t"}, "hi"))
+    assert len(seen) == sent

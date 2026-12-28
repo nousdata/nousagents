@@ -55,19 +55,38 @@ async def _sprite_env(*args: str) -> None:
         log.warning("sprite-env %s: %s", args[0], err.decode(errors="replace")[:200])
 
 
+RETRY_AFTER = (2, 10)  # seconds
+
+
 async def send_reply(reply: dict[str, str], text: str) -> None:
-    try:
-        async with httpx.AsyncClient(timeout=20) as http:
-            response = await http.post(
-                reply["url"],
-                json={"text": text},
-                headers={"Authorization": f"Bearer {reply['token']}"},
-            )
-        if response.status_code >= 300:
-            log.warning("reply refused: %d", response.status_code)
-    except httpx.HTTPError as e:
-        # Not sent again: it may have arrived, and a second copy is a second text.
-        log.error("reply failed: %s", type(e).__name__)
+    """Sent again only when the other side surely did not deliver it: it said 503, or we never
+    reached it. Anything less certain could put the same text on someone's phone twice."""
+    async with httpx.AsyncClient(timeout=20) as http:
+        for wait in (*RETRY_AFTER, None):
+            try:
+                response = await http.post(
+                    reply["url"],
+                    json={"text": text},
+                    headers={"Authorization": f"Bearer {reply['token']}"},
+                )
+                if response.status_code < 300:
+                    return
+                problem, again = f"answered {response.status_code}", response.status_code == 503
+            except httpx.HTTPError as e:
+                problem = type(e).__name__
+                again = isinstance(e, httpx.ConnectError | httpx.ConnectTimeout)
+            log.warning("reply not delivered: %s", problem)
+            if not again or wait is None:
+                return
+            await asyncio.sleep(wait)
+
+
+def _words(message: dict[str, Any]) -> str:
+    """What they said, and where to fetch anything they sent with it."""
+    files = [a["url"] for a in message.get("attachments") or []]
+    return "\n".join(
+        [message["text"], *(f"[They attached a file: {url}]" for url in files)]
+    ).strip()
 
 
 def _short(text: str) -> str:
@@ -116,7 +135,7 @@ class Desk:
         answer = SORRY
         if self._inbox.start(message_id):
             turn = asyncio.ensure_future(
-                self._run(message["conversation"]["id"], message_id, message["text"])
+                self._run(message["conversation"]["id"], message_id, _words(message))
             )
             try:
                 async with asyncio.timeout(TURN_SECONDS):
@@ -140,9 +159,15 @@ def _problem(message: Any, config: Config) -> str | None:
     conversation = message.get("conversation")
     if not isinstance(conversation, dict) or not isinstance(conversation.get("id"), str):
         return "conversation.id is required"
-    for key in ("message_id", "text"):
-        if not isinstance(message.get(key), str) or not message[key].strip():
-            return f"{key} is required"
+    attachments = message.get("attachments") or []
+    if not isinstance(attachments, list) or not all(
+        isinstance(a, dict) and isinstance(a.get("url"), str) for a in attachments
+    ):
+        return "attachments need a url each"
+    if not isinstance(message.get("message_id"), str) or not message["message_id"].strip():
+        return "message_id is required"
+    if not isinstance(message.get("text"), str) or not (message["text"].strip() or attachments):
+        return "text is required"
     reply = message.get("reply")
     if reply is not None:
         if not isinstance(reply, dict) or not isinstance(reply.get("token"), str):
