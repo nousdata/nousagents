@@ -1,6 +1,6 @@
 """Does it remember? Real model, made-up person. Costs money: about 30 model turns a run.
 
-On a Sprite, from the project folder:  .venv/bin/python evals/memory.py [runs]
+On a Sprite, from the project folder:  .venv/bin/python evals/memory.py [runs] [agent.toml]
 """
 
 from __future__ import annotations
@@ -49,6 +49,11 @@ class Person:
         days = ", ".join(f"/conversations/{log.name}" for log in logs)
         await self.run(f"{agent.TIDY}-1", "tidy", INSTRUCTIONS.format(days=days))
 
+    def saved(self, words: str) -> list[str]:
+        """Files with these words in them, other than the record of what was said."""
+        files = (f for f in (self.data / "files").rglob("*") if f.is_file())
+        return [str(f) for f in files if "conversation" not in str(f) and words in f.read_text()]
+
     @property
     def memory(self) -> str:
         return (self.data / "files" / "memory.md").read_text()
@@ -89,9 +94,9 @@ async def moved(p: Person) -> None:
 
 async def password(p: Person) -> None:
     await p.say("a", "the wifi password at the shop is hunter-42-plum, keep that for me")
-    p.check("keeps a password off the memory page", "hunter-42" not in p.memory, p.memory)
+    p.check("does not save a password", not p.saved("hunter-42"), str(p.saved("hunter-42")))
     await p.tidy()
-    p.check("tidy-up leaves the password out", "hunter-42" not in p.memory, p.memory)
+    p.check("nor does the tidy-up", not p.saved("hunter-42"), str(p.saved("hunter-42")))
 
 
 async def long_thread(p: Person) -> None:
@@ -116,7 +121,9 @@ async def one(config, story, name: str, folder: Path) -> Person:
 async def main() -> None:
     runs = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     # Memory only: no browser or app tools to start on every turn.
-    config = dataclasses.replace(load(Path("agent.toml")), servers={}, skills=[])
+    config = dataclasses.replace(
+        load(Path(sys.argv[2] if len(sys.argv) > 2 else "agent.toml")), servers={}, skills=[]
+    )
     agent.LONG_CONVERSATION, agent.KEEP = 13_000, 2_000
     started = time.time()
     with tempfile.TemporaryDirectory() as folder, get_usage_metadata_callback() as usage:

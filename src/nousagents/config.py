@@ -20,6 +20,8 @@ class Config:
     instructions: str
     model: str
     model_url: str
+    # How hard the model thinks before it answers: low, medium or high. Empty is its own default.
+    effort: str = ""
     # Where answers may be sent. A message naming any other address is refused.
     reply_urls: tuple[str, ...] = ()
     # Tool servers by name, as MCP connections.
@@ -57,6 +59,7 @@ def load(path: Path) -> Config:
         instructions=raw["instructions"],
         model=raw["model"],
         model_url=raw["model_url"],
+        effort=raw.get("effort", ""),
         reply_urls=reply_urls,
         servers=servers,
         skills=tuple(skills),

@@ -16,7 +16,7 @@ from deepagents import create_deep_agent
 from deepagents.backends import LocalShellBackend
 from deepagents.middleware.summarization import SummarizationMiddleware
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
@@ -43,16 +43,34 @@ Run = Callable[[str, str, str], Awaitable[str]]
 MODEL_TIMEOUT_MS = 300_000
 
 
+def _is_claude(config: Config) -> bool:
+    """Claude reuses what it has already read, at a twentieth of the price, only when asked to.
+    Most other models do it by themselves."""
+    return config.model.startswith("anthropic/")
+
+
+def _instructions(config: Config, same: str, changing: str) -> str | SystemMessage:
+    """For Claude, the tools and the part that never changes are marked to be kept for an hour,
+    so a new conversation does not pay for them again."""
+    if not _is_claude(config):
+        return f"{same}\n\n{changing}"
+    keep = {"type": "ephemeral", "ttl": "1h"}
+    return SystemMessage(
+        [
+            {"type": "text", "text": same, "cache_control": keep},
+            {"type": "text", "text": f"\n\n{changing}"},
+        ]
+    )
+
+
 def _model(config: Config) -> BaseChatModel:
-    # Claude reuses what it has already read, at a twentieth of the price, only when asked to.
-    # Most other models do it by themselves.
-    claude = config.model.startswith("anthropic/")
     return ChatOpenRouter(
         model=config.model,
         base_url=config.model_url,
         api_key="held-by-the-connector",  # the connector replaces this with the real key
         timeout=MODEL_TIMEOUT_MS,
-        model_kwargs={"cache_control": {"type": "ephemeral"}} if claude else {},
+        reasoning={"effort": config.effort} if config.effort else None,
+        model_kwargs={"cache_control": {"type": "ephemeral"}} if _is_claude(config) else {},
     )
 
 
@@ -135,8 +153,11 @@ async def open_agent(
                     model=chat_model,
                     tools=tools,
                     # Read each turn: another conversation may have added to it.
-                    system_prompt=system_prompt(
-                        config.instructions, guides, memory_file.read_text(), unavailable
+                    system_prompt=_instructions(
+                        config,
+                        *system_prompt(
+                            config.instructions, guides, memory_file.read_text(), unavailable
+                        ),
                     ),
                     skills=skills or None,
                     backend=shell,
