@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
+
+log = logging.getLogger("nousagents")
 
 _RULES = """\
 ## How you work
@@ -30,23 +33,30 @@ _RULES = """\
   memory.md, /conversations/ is conversations/.
 - /memory.md is what you know about them, shown to you every time. When you learn something
   that will still matter in a month, edit it; correct what turns out wrong.
-- /conversations/ holds every past conversation, one file a day. When they mention something
+- /conversations/ holds every past conversation, in files named by date. When they mention something
   you don't see here, search it, trying a few different words, before you say you don't know.
 """
 
 
 MAX_MEMORY = 16_000
-MAX_GUIDE = 10_000
+MAX_GUIDE = 40_000
 
 
 def system_prompt(
-    instructions: str, guides: dict[str, str], memory: str, unavailable: list[str]
+    instructions: str,
+    guides: dict[str, str],
+    memory: str,
+    unavailable: list[str],
+    context: str = "",
 ) -> tuple[str, str]:
     """The part that is the same in every conversation, and the part that changes as it learns.
     Neither changes from one minute to the next, so the model provider can cache them and the
     conversation after them."""
     parts = [instructions.strip()]
-    parts += [f"## Using {name}\n{guide[:MAX_GUIDE].strip()}" for name, guide in guides.items()]
+    for name, guide in guides.items():
+        if len(guide) > MAX_GUIDE:
+            log.error("the instructions of %s are cut at %d characters", name, MAX_GUIDE)
+        parts.append(f"## Using {name}\n{guide[:MAX_GUIDE].strip()}")
     parts.append(_RULES.strip())
     now = ["## /memory.md\n" + memory[:MAX_MEMORY].strip()]
     if len(memory) > MAX_MEMORY:
@@ -56,6 +66,8 @@ def system_prompt(
             "These tools are not working right now; say so if a task needs one: "
             + ", ".join(unavailable)
         )
+    if context:
+        now.append("## Right now, from the app\n" + context.strip())
     return "\n\n".join(parts), "\n\n".join(now)
 
 

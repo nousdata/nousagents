@@ -112,8 +112,8 @@ STORIES = (recall, moved, password, long_thread)
 
 
 async def one(config, story, name: str, folder: Path) -> Person:
-    async with agent.open_agent(config, folder / name) as run:
-        person = Person(run, folder / name, name)
+    async with agent.open_agent(config, folder / name) as opened:
+        person = Person(opened.run, folder / name, name)
         await story(person)
         return person
 

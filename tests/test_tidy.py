@@ -7,7 +7,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from nousagents import server
-from nousagents.agent import TIDY
+from nousagents.agent import TIDY, Agent
 from nousagents.config import Config
 from nousagents.tidy import tidy
 
@@ -17,13 +17,13 @@ CONFIG = Config("ace", "Be brief.", "m", "http://model")
 def night(tmp_path, answer="Tidied."):
     seen = []
 
-    async def run(conversation, message_id, text):
+    async def run(conversation, message_id, text, extra):
         seen.append((conversation, text))
         return answer
 
     @asynccontextmanager
     async def opened(config, data):
-        yield run
+        yield Agent(run, None)
 
     with TestClient(server.create_app(CONFIG, "s3cret", tmp_path, opened)) as http:
         return tidy(tmp_path, "s3cret", http), seen

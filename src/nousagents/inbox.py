@@ -46,6 +46,10 @@ class Inbox:
             "UPDATE inbox SET answer = ?, message = '{}' WHERE id = ?", (answer, message_id)
         )
 
+    def forget_answers(self) -> None:
+        """They are kept only for a sender who asks twice."""
+        self._db.execute("UPDATE inbox SET answer = '' WHERE answer IS NOT NULL")
+
     def answer(self, message_id: str) -> str | None:
         row = self._db.execute("SELECT answer FROM inbox WHERE id = ?", (message_id,)).fetchone()
         return row[0] if row else None

@@ -4,12 +4,14 @@ memory on its disk."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,8 +19,9 @@ from typing import Any
 from deepagents import create_deep_agent
 from deepagents.backends import LocalShellBackend
 from deepagents.middleware.summarization import SummarizationMiddleware
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
@@ -38,8 +41,27 @@ TIDY = "nousagents-tidy"  # conversations that are the nightly tidy-up's start w
 LONG_CONVERSATION = 60_000
 KEEP = 12_000
 
-# (conversation, message id, text) -> answer
-Run = Callable[[str, str, str], Awaitable[str]]
+
+@dataclass(frozen=True)
+class Extra:
+    """What can come with a message besides its words."""
+
+    context: str = ""  # what the app wants known for this answer, such as the open page
+    files: tuple[dict[str, str], ...] = ()  # name, mime and base64: seen for this answer only
+    # What was said here before the agent took over, as (them or you, words), oldest first.
+    earlier: tuple[tuple[str, str], ...] = ()
+    say: Callable[[str], None] | None = None  # given the answer piece by piece as it is written
+
+
+# (conversation, message id, text, extra) -> answer
+Run = Callable[[str, str, str, Extra], Awaitable[str]]
+
+
+@dataclass(frozen=True)
+class Agent:
+    run: Run
+    # Deletes a conversation, or with None everything it knows and has been told.
+    forget: Callable[[str | None], Awaitable[None]]
 
 
 # Without this the client gives up after 5 seconds and asks again, forever on a long answer.
@@ -208,18 +230,69 @@ def _install_skills(config: Config, files: Path) -> list[str]:
     return ["/skills/"] if config.skills else []
 
 
-def _log_exchange(folder: Path, text: str, answer: str) -> None:
-    """Every word said, one file a day, for the agent to search."""
+def _mark(conversation: str) -> str:
+    return hashlib.sha256(conversation.encode()).hexdigest()[:12]
+
+
+def _log_exchange(folder: Path, conversation: str, text: str, answer: str) -> None:
+    """Every word said, for the agent to search. A file for each conversation and day, so that
+    one conversation can be deleted."""
     now = datetime.now(UTC)
     folder.mkdir(exist_ok=True)
-    with (folder / f"{now:%Y-%m-%d}.md").open("a") as day:
+    with (folder / f"{now:%Y-%m-%d}-{_mark(conversation)}.md").open("a") as day:
         day.write(f"## {now:%H:%M} UTC\nThem: {text}\n\nYou: {answer}\n\n")
+
+
+class _ShowFiles(AgentMiddleware):
+    """Puts a message's files in front of the model while it answers that message. They are left
+    out of the history, where they would be sent and paid for again with every later one."""
+
+    def __init__(self, message_id: str, files: tuple[dict[str, str], ...]) -> None:
+        super().__init__()
+        self._id = message_id
+        self._blocks = [
+            {
+                "type": "image" if file["mime"].startswith("image/") else "file",
+                "base64": file["data"],
+                "mime_type": file["mime"],
+                "filename": file["name"],
+            }
+            for file in files
+        ]
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        messages = [
+            HumanMessage([{"type": "text", "text": m.text}, *self._blocks], id=m.id)
+            if m.id == self._id
+            else m
+            for m in request.messages
+        ]
+        return await handler(request.override(messages=messages))
+
+
+async def _answer(agent: Any, asked: dict[str, Any], thread: Any, extra: Extra) -> str:
+    if not extra.say:
+        result = await agent.ainvoke(asked, thread)
+        return str(result["messages"][-1].text).strip()
+    result = {}
+    async for kind, part in agent.astream(asked, thread, stream_mode=["messages", "values"]):
+        if kind == "values":
+            result = part
+            continue
+        piece, about = part
+        # "|" marks a helper agent at work inside a tool: its words are not the answer.
+        if isinstance(piece, AIMessageChunk) and "|" not in about.get(
+            "langgraph_checkpoint_ns", ""
+        ):
+            if piece.text:
+                extra.say(piece.text)
+    return str(result["messages"][-1].text).strip()
 
 
 @asynccontextmanager
 async def open_agent(
     config: Config, data: Path, model: BaseChatModel | None = None
-) -> AsyncIterator[Run]:
+) -> AsyncIterator[Agent]:
     files = data / "files"
     files.mkdir(parents=True, exist_ok=True)
     memory_file = files / "memory.md"
@@ -232,7 +305,24 @@ async def open_agent(
 
     async with AsyncSqliteSaver.from_conn_string(str(data / "conversations.db")) as history:
 
-        async def run(conversation: str, message_id: str, text: str) -> str:
+        async def forget(conversation: str | None) -> None:
+            if conversation is None:
+                for left in [*files.iterdir(), data / "tidied"]:
+                    shutil.rmtree(left) if left.is_dir() else left.unlink(missing_ok=True)
+                _install_skills(config, files)
+                async with history.conn.execute("SELECT DISTINCT thread_id FROM checkpoints") as c:
+                    threads = [row[0] for row in await c.fetchall()]
+            else:
+                threads = [conversation]
+                for day in (files / "conversations").glob(f"*-{_mark(conversation)}.md"):
+                    day.unlink()
+                # Long tool results, and the older part of long conversations.
+                for left in ("large_tool_results", "conversation_history"):
+                    shutil.rmtree(files / left, ignore_errors=True)
+            for thread in threads:
+                await history.adelete_thread(thread)
+
+        async def run(conversation: str, message_id: str, text: str, extra: Extra = Extra()) -> str:
             # Opened each turn, so an app can change its tools without a restart here.
             if not memory_file.exists():
                 memory_file.write_text("# What I know about the person I work for\n")
@@ -249,7 +339,11 @@ async def open_agent(
                     system_prompt=_instructions(
                         config,
                         *system_prompt(
-                            config.instructions, guides, memory_file.read_text(), unavailable
+                            config.instructions,
+                            guides,
+                            memory_file.read_text(),
+                            unavailable,
+                            extra.context,
                         ),
                     ),
                     skills=skills or None,
@@ -261,18 +355,26 @@ async def open_agent(
                             backend=shell,
                             trigger=("tokens", LONG_CONVERSATION),
                             keep=("tokens", KEEP),
-                        )
+                        ),
+                        *([_ShowFiles(message_id, extra.files)] if extra.files else []),
                     ],
                     checkpointer=history,
                 )
+                thread = {"configurable": {"thread_id": conversation}}
+                before = []
+                if extra.earlier and not (await agent.aget_state(thread)).values.get("messages"):
+                    before = [
+                        (AIMessage if who == "you" else HumanMessage)(words)
+                        for who, words in extra.earlier
+                    ]
                 # The id makes a message that is run again replace itself in the history.
-                result = await agent.ainvoke(
-                    {"messages": [HumanMessage(stamped(text), id=message_id)]},
-                    {"configurable": {"thread_id": conversation}},
-                )
-            answer = str(result["messages"][-1].text).strip()
-            if not tidying:
-                _log_exchange(files / "conversations", text, answer)
+                asked = {"messages": [*before, HumanMessage(stamped(text), id=message_id)]}
+                answer = await _answer(agent, asked, thread, extra)
+            if tidying:
+                # It has read whole conversations, and nothing will be asked of it again.
+                await history.adelete_thread(conversation)
+            else:
+                _log_exchange(files / "conversations", conversation, text, answer)
             return answer
 
-        yield run
+        yield Agent(run, forget)

@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage
 from mcp.server.fastmcp import FastMCP
 
 from nousagents import agent as agent_module
-from nousagents.agent import open_agent
+from nousagents.agent import Extra, open_agent
 from nousagents.config import Config, load
 
 
@@ -73,8 +73,8 @@ def test_uses_the_apps_tools_and_remembers_across_restarts(jobs_app, tmp_path):
     )
 
     async def turn(model, message_id, text):
-        async with open_agent(config, tmp_path, model) as run:
-            return await run("c1", message_id, text)
+        async with open_agent(config, tmp_path, model) as a:
+            return await a.run("c1", message_id, text)
 
     first = Scripted(messages=iter([call("list_jobs", {}), AIMessage("One: welder.")]), seen=[])
     assert asyncio.run(turn(first, "m1", "my jobs?")) == "One: welder."
@@ -93,8 +93,8 @@ def test_the_shell_runs_but_does_not_see_our_environment(tmp_path, monkeypatch):
     )
 
     async def turn():
-        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as run:
-            return await run("c1", "m1", "go")
+        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as a:
+            return await a.run("c1", "m1", "go")
 
     assert asyncio.run(turn()) == "ok"
     (output,) = results(model)
@@ -105,8 +105,8 @@ def answer_with(config, tmp_path, *script):
     model = Scripted(messages=iter(script), seen=[])
 
     async def turn():
-        async with open_agent(config, tmp_path, model) as run:
-            return await run("c1", "m1", "go")
+        async with open_agent(config, tmp_path, model) as a:
+            return await a.run("c1", "m1", "go")
 
     return asyncio.run(turn()), model
 
@@ -228,9 +228,9 @@ def test_a_long_conversation_is_shortened_but_the_words_are_kept(tmp_path, monke
     )
 
     async def turns():
-        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as run:
-            await run("c1", "m1", "I like boats")
-            return await run("c1", "m2", "still there?")
+        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as a:
+            await a.run("c1", "m1", "I like boats")
+            return await a.run("c1", "m2", "still there?")
 
     assert asyncio.run(turns()) == "yes"
     last = "\n".join(m.text for m in model.seen[-1])
@@ -244,3 +244,52 @@ def test_the_model_client_waits_for_long_answers_and_reuses_what_claude_has_read
     client = agent_module._model(config)
     assert client.client.sdk_configuration.timeout_ms == agent_module.MODEL_TIMEOUT_MS
     assert ("cache_control" in client._default_params) == asks
+
+
+def test_context_files_and_earlier_words_are_there_when_they_should_be(tmp_path):
+    model = Scripted(messages=iter([AIMessage("a cv"), AIMessage("yes")]))
+    said = []
+    first = Extra(
+        context="On the jobs page.",
+        files=({"name": "cv.pdf", "mime": "application/pdf", "data": "QUJD"},),
+        earlier=(("them", "hello"), ("you", "hi there")),
+        say=said.append,
+    )
+
+    async def turns():
+        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as a:
+            assert await a.run("c1", "m1", "what is this?", first) == "a cv"
+            await a.run("c1", "m2", "sure?", Extra(earlier=first.earlier))
+
+    asyncio.run(turns())
+    assert "".join(said) == "a cv"
+    one, two = model.seen
+    assert "On the jobs page." in one[0].text and "On the jobs page." not in two[0].text
+    assert [m.text for m in one[1:3]] == ["hello", "hi there"]
+    assert "QUJD" in str(one) and "QUJD" not in str(two)
+    assert [m.text for m in two].count("hello") == 1
+
+
+def test_a_deleted_conversation_is_gone_and_the_others_stay(tmp_path):
+    model = Scripted(messages=iter([AIMessage(str(n)) for n in range(5)]))
+    files = tmp_path / "files"
+
+    def everything():
+        return "".join(p.read_text() for p in files.rglob("*") if p.is_file())
+
+    async def turns():
+        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as a:
+            await a.run("c1", "m1", "the secret is boats")
+            await a.run("c2", "m2", "I like trains")
+            (files / "memory.md").write_text("likes trains")
+            await a.forget("c1")
+            assert "boats" not in everything() and "trains" in everything()
+            await a.run("c1", "m3", "hello again")
+            await a.run("c2", "m4", "and you?")
+            await a.forget(None)
+            assert everything() == ""
+            await a.run("c2", "m5", "who am I?")
+
+    asyncio.run(turns())
+    assert "boats" not in str(model.seen[2]) and "I like trains" in str(model.seen[3])
+    assert "trains" not in str(model.seen[4])
