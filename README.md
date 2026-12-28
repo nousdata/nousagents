@@ -10,14 +10,15 @@ It is new and has not served real users yet.
 
 ## Give your app an agent
 
-1. **Expose your app's tools** as an MCP server.
+1. **Expose your app's tools** as an MCP server. Its `instructions`, if it sends any, are given to
+   the agent, so how to use your app can live in your app.
 2. **Describe the agent** in an `agent.toml`; start from [examples/agent.toml](examples/agent.toml).
    Any model on OpenRouter works.
 3. **Create a Sprite and deploy:**
 
    ```bash
    fly sprites create my-agent --skip-console
-   ./deploy.sh my-agent agent.toml
+   ./deploy.sh my-agent agent.toml America/Chicago   # the person's time zone
    ```
 
 4. **Send it messages.** `POST /messages`, signed with
@@ -59,6 +60,12 @@ Plain files on the person's own Sprite:
 
 - `memory.md`: what matters about them, in front of the agent on every message
 - `conversations/`: everything said, one file a day, which the agent searches when it needs to
+
+At 3 in the morning, their time, the agent reads the new conversations and tidies `memory.md`. The
+page from before each tidy-up is kept in `memory-before/`. Nights with nothing new use no model.
+
+A long conversation is shortened to a summary past 60,000 tokens, so an endless text thread doesn't
+make every message cost more. The words stay in `conversations/`.
 
 ## Keys
 

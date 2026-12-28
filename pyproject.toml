@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 nousagents = "nousagents.server:main"
+nousagents-tidy = "nousagents.tidy:main"
 
 [dependency-groups]
 dev = ["mcp>=1.24,<2", "pytest>=8", "ruff>=0.9"]

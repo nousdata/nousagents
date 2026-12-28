@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Put this code and an agent.toml on a Sprite, and (re)start it there.
-#   ./deploy.sh <sprite> <agent.toml>
+#   ./deploy.sh <sprite> <agent.toml> [their time zone, such as America/Chicago]
 set -euo pipefail
-sprite=$1 config=$2
+sprite=$1 config=$2 timezone=${3:-UTC}
 cd "$(dirname "$0")"
 dir=/home/sprite/nousagents
 
@@ -25,3 +25,6 @@ on -- bash -lc "
 
 fly sprites services register "$sprite" http --port 8080 --cwd "$dir" -- "$dir/.venv/bin/nousagents"
 fly sprites services restart "$sprite" http
+# Tidies the agent's memory at 3 in the morning, then lets the Sprite go back to sleep.
+fly sprites automations create "$sprite" tidy --cron '0 3 * * *' --timezone "$timezone" \
+  --exec --after sleep_if_woken --timeout 12m -- /bin/sh -c "cd $dir && .venv/bin/nousagents-tidy"

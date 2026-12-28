@@ -14,6 +14,7 @@ from typing import Any
 
 from deepagents import create_deep_agent
 from deepagents.backends import LocalShellBackend
+from deepagents.middleware.summarization import SummarizationMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool
@@ -27,6 +28,13 @@ from .prompt import stamped, system_prompt
 
 log = logging.getLogger("nousagents")
 
+TIDY = "nousagents-tidy"  # conversations that are the nightly tidy-up's start with this
+
+# A text thread never ends, and all of it is sent with each message. Past this many tokens the
+# older part becomes a summary; the words themselves stay in /conversations/.
+LONG_CONVERSATION = 60_000
+KEEP = 12_000
+
 # (conversation, message id, text) -> answer
 Run = Callable[[str, str, str], Awaitable[str]]
 
@@ -39,21 +47,30 @@ def _model(config: Config) -> BaseChatModel:
 
 
 @asynccontextmanager
-async def _tools(servers: dict[str, Any]) -> AsyncIterator[tuple[list[BaseTool], list[str]]]:
+async def _tools(
+    servers: dict[str, Any],
+) -> AsyncIterator[tuple[list[BaseTool], dict[str, str], list[str]]]:
     """Every server's tools, each on one connection for the whole turn (a browser has to stay
-    open between clicks), and the names of the servers that did not answer."""
+    open between clicks); what each server says about using them; and the names of the servers
+    that did not answer."""
     client = MultiServerMCPClient(servers)
     tools: list[BaseTool] = []
+    guides: dict[str, str] = {}
     unavailable: list[str] = []
     async with AsyncExitStack() as open_sessions:
         for name in servers:
             try:
-                session = await open_sessions.enter_async_context(client.session(name))
+                session = await open_sessions.enter_async_context(
+                    client.session(name, auto_initialize=False)
+                )
+                about = await session.initialize()
                 tools += await load_mcp_tools(session, server_name=name, handle_tool_errors=True)
+                if about.instructions:
+                    guides[name] = about.instructions
             except Exception:
                 log.exception("add-on %s did not start", name)
                 unavailable.append(name)
-        yield tools, unavailable
+        yield tools, guides, unavailable
 
 
 def _install_skills(config: Config, files: Path) -> list[str]:
@@ -93,16 +110,26 @@ async def open_agent(
             # Opened each turn, so an app can change its tools without a restart here.
             if not memory_file.exists():
                 memory_file.write_text("# What I know about the person I work for\n")
-            async with _tools(config.servers) as (tools, unavailable):
+            tidying = conversation.startswith(TIDY)
+            async with _tools({} if tidying else config.servers) as (tools, guides, unavailable):
                 agent = create_deep_agent(
                     model=chat_model,
                     tools=tools,
                     # Read each turn: another conversation may have added to it.
                     system_prompt=system_prompt(
-                        config.instructions, memory_file.read_text(), unavailable
+                        config.instructions, guides, memory_file.read_text(), unavailable
                     ),
                     skills=skills or None,
                     backend=shell,
+                    # Takes the place of the built-in one, which waits far longer.
+                    middleware=[
+                        SummarizationMiddleware(
+                            chat_model,
+                            backend=shell,
+                            trigger=("tokens", LONG_CONVERSATION),
+                            keep=("tokens", KEEP),
+                        )
+                    ],
                     checkpointer=history,
                 )
                 # The id makes a message that is run again replace itself in the history.
@@ -111,7 +138,8 @@ async def open_agent(
                     {"configurable": {"thread_id": conversation}},
                 )
             answer = str(result["messages"][-1].text).strip()
-            _log_exchange(files / "conversations", text, answer)
+            if not tidying:
+                _log_exchange(files / "conversations", text, answer)
             return answer
 
         yield run

@@ -32,12 +32,17 @@ _RULES = """\
 
 
 MAX_MEMORY = 16_000
+MAX_GUIDE = 10_000
 
 
-def system_prompt(instructions: str, memory: str, unavailable: list[str]) -> str:
+def system_prompt(
+    instructions: str, guides: dict[str, str], memory: str, unavailable: list[str]
+) -> str:
     """Nothing here changes from one minute to the next, so the model provider can cache it and
     the conversation after it."""
-    parts = [instructions.strip(), _RULES.strip(), "## /memory.md\n" + memory[:MAX_MEMORY].strip()]
+    parts = [instructions.strip()]
+    parts += [f"## Using {name}\n{guide[:MAX_GUIDE].strip()}" for name, guide in guides.items()]
+    parts += [_RULES.strip(), "## /memory.md\n" + memory[:MAX_MEMORY].strip()]
     if len(memory) > MAX_MEMORY:
         parts.append("(/memory.md is too long to show in full. Shorten it.)")
     if unavailable:

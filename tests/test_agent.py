@@ -13,6 +13,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from mcp.server.fastmcp import FastMCP
 
+from nousagents import agent as agent_module
 from nousagents.agent import open_agent
 from nousagents.config import Config, load
 
@@ -34,7 +35,9 @@ def call(name, args):
 
 @pytest.fixture
 def jobs_app():
-    app = FastMCP("jobs", stateless_http=True, json_response=True)
+    app = FastMCP(
+        "jobs", instructions="Say job titles in full.", stateless_http=True, json_response=True
+    )
 
     @app.tool()
     def list_jobs() -> str:
@@ -76,6 +79,7 @@ def test_uses_the_apps_tools_and_remembers_across_restarts(jobs_app, tmp_path):
     first = Scripted(messages=iter([call("list_jobs", {}), AIMessage("One: welder.")]), seen=[])
     assert asyncio.run(turn(first, "m1", "my jobs?")) == "One: welder."
     assert results(first) == ["Welder at Acme"]
+    assert "Say job titles in full." in first.seen[0][0].text
 
     second = Scripted(messages=iter([AIMessage("Acme.")]), seen=[])
     assert asyncio.run(turn(second, "m2", "where?")) == "Acme."
@@ -189,3 +193,24 @@ def test_a_missing_add_on_and_a_plain_http_reply_address_are_refused(tmp_path):
         (tmp_path / "agent.toml").write_text(base + bad)
         with pytest.raises(ValueError):
             load(tmp_path / "agent.toml")
+
+
+def test_a_long_conversation_is_shortened_but_the_words_are_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_module, "LONG_CONVERSATION", 2_000)
+    monkeypatch.setattr(agent_module, "KEEP", 200)
+    model = Scripted(
+        messages=iter(
+            [AIMessage("ok " * 3000), AIMessage("SUMMARY: likes boats"), AIMessage("yes")]
+        ),
+        seen=[],
+    )
+
+    async def turns():
+        async with open_agent(Config("a", "i", "m", "u"), tmp_path, model) as run:
+            await run("c1", "m1", "I like boats")
+            return await run("c1", "m2", "still there?")
+
+    assert asyncio.run(turns()) == "yes"
+    last = "\n".join(m.text for m in model.seen[-1])
+    assert "SUMMARY: likes boats" in last and "ok ok ok" not in last
+    assert "I like boats" in next((tmp_path / "files" / "conversations").glob("*")).read_text()

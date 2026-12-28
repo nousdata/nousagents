@@ -155,10 +155,14 @@ def _problem(message: Any, config: Config) -> str | None:
 Open = Callable[[Config, Path], AbstractAsyncContextManager[Run]]
 
 
-def create_app(config: Config, secret: str, data: Path, open_agent: Open = open_agent) -> Starlette:
+def signer(secret: str) -> Webhook:
     if not secret:
         raise ValueError("a signing secret is required")
-    webhook = Webhook(secret) if secret.startswith("whsec_") else Webhook(secret.encode())
+    return Webhook(secret) if secret.startswith("whsec_") else Webhook(secret.encode())
+
+
+def create_app(config: Config, secret: str, data: Path, open_agent: Open = open_agent) -> Starlette:
+    webhook = signer(secret)
     data.mkdir(parents=True, exist_ok=True)
 
     @contextlib.asynccontextmanager
