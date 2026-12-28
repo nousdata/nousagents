@@ -24,6 +24,8 @@ _RULES = """\
 
 ## Your machine
 - This computer is yours and private to this person. Files you save are here next time.
+- Shell commands start in that same folder, so there leave off the first slash: /memory.md is
+  memory.md, /conversations/ is conversations/.
 - /memory.md is what you know about them, shown to you every time. When you learn something
   that will still matter in a month, edit it; correct what turns out wrong. No secrets in it.
 - /conversations/ holds every past conversation, one file a day. When they mention something

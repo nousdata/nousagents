@@ -214,3 +214,11 @@ def test_a_long_conversation_is_shortened_but_the_words_are_kept(tmp_path, monke
     last = "\n".join(m.text for m in model.seen[-1])
     assert "SUMMARY: likes boats" in last and "ok ok ok" not in last
     assert "I like boats" in next((tmp_path / "files" / "conversations").glob("*")).read_text()
+
+
+@pytest.mark.parametrize(("model", "asks"), [("anthropic/claude-opus-5.6", True), ("z/m", False)])
+def test_the_model_client_waits_for_long_answers_and_reuses_what_claude_has_read(model, asks):
+    config = Config(name="a", instructions="", model=model, model_url="http://127.0.0.1:1/v1")
+    client = agent_module._model(config)
+    assert client.client.sdk_configuration.timeout_ms == agent_module.MODEL_TIMEOUT_MS
+    assert ("cache_control" in client._default_params) == asks

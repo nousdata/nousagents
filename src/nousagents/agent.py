@@ -39,10 +39,20 @@ KEEP = 12_000
 Run = Callable[[str, str, str], Awaitable[str]]
 
 
+# Without this the client gives up after 5 seconds and asks again, forever on a long answer.
+MODEL_TIMEOUT_MS = 300_000
+
+
 def _model(config: Config) -> BaseChatModel:
-    # The connector replaces this with the real key.
+    # Claude reuses what it has already read, at a twentieth of the price, only when asked to.
+    # Most other models do it by themselves.
+    claude = config.model.startswith("anthropic/")
     return ChatOpenRouter(
-        model=config.model, base_url=config.model_url, api_key="held-by-the-connector"
+        model=config.model,
+        base_url=config.model_url,
+        api_key="held-by-the-connector",  # the connector replaces this with the real key
+        timeout=MODEL_TIMEOUT_MS,
+        model_kwargs={"cache_control": {"type": "ephemeral"}} if claude else {},
     )
 
 
