@@ -47,29 +47,38 @@ def _model(config: Config) -> BaseChatModel:
 
 
 @asynccontextmanager
+async def _server(
+    client: MultiServerMCPClient, name: str
+) -> AsyncIterator[tuple[list[BaseTool], str]]:
+    """One server's tools and what it says about using them. A server that does not answer fails
+    in here, so it closes its own connection and leaves the others alone."""
+    async with client.session(name, auto_initialize=False) as session:
+        about = await session.initialize()
+        tools = await load_mcp_tools(session, server_name=name, handle_tool_errors=True)
+        yield tools, about.instructions or ""
+
+
+@asynccontextmanager
 async def _tools(
     servers: dict[str, Any],
 ) -> AsyncIterator[tuple[list[BaseTool], dict[str, str], list[str]]]:
     """Every server's tools, each on one connection for the whole turn (a browser has to stay
-    open between clicks); what each server says about using them; and the names of the servers
-    that did not answer."""
+    open between clicks), the servers' guides, and the names of those that did not answer."""
     client = MultiServerMCPClient(servers)
     tools: list[BaseTool] = []
     guides: dict[str, str] = {}
     unavailable: list[str] = []
-    async with AsyncExitStack() as open_sessions:
+    async with AsyncExitStack() as open_servers:
         for name in servers:
             try:
-                session = await open_sessions.enter_async_context(
-                    client.session(name, auto_initialize=False)
-                )
-                about = await session.initialize()
-                tools += await load_mcp_tools(session, server_name=name, handle_tool_errors=True)
-                if about.instructions:
-                    guides[name] = about.instructions
+                its_tools, guide = await open_servers.enter_async_context(_server(client, name))
             except Exception:
                 log.exception("add-on %s did not start", name)
                 unavailable.append(name)
+                continue
+            tools += its_tools
+            if guide:
+                guides[name] = guide
         yield tools, guides, unavailable
 
 
